@@ -1,8 +1,14 @@
 import tempfile
 import unittest
+import json
+import sqlite3
+import threading
+from http.client import HTTPConnection
+from http.server import ThreadingHTTPServer
+from unittest.mock import patch
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from server import Store, validate, page, EMAIL_ATTEMPT_EVENTS, ASSESSMENT_PROGRESS_EVENTS
+from server import Store, Handler, validate, page, EMAIL_ATTEMPT_EVENTS, ASSESSMENT_PROGRESS_EVENTS
 
 def payload(**kw):
     return dict(page='/question/what-happens-after-death',target='none',source='google_paid',event='article_view',quality='visitor',receipt='aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa',**kw)
@@ -81,4 +87,139 @@ class Counters(unittest.TestCase):
             self.assertEqual(len(s.report()['rows']),1)
             self.assertEqual(s.report()['rows'][0]['count'],1)
             self.assertNotIn('receipt',str(s.report()))
+class Diagnostics(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(dir=Path(__file__).parent)
+        self.dbpath = str(Path(self.tmp.name)/'data.sqlite')
+        self.store = Store(self.dbpath)
+        self.http = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+        self.http.store = self.store
+        self.thread = threading.Thread(target=self.http.serve_forever, daemon=True)
+        self.thread.start()
+
+    def tearDown(self):
+        self.http.shutdown()
+        self.http.server_close()
+        self.thread.join()
+        self.tmp.cleanup()
+
+    def request(self, data=None, body=None, headers=None, method='POST', path='/__metrics/v1/event'):
+        body = json.dumps(data if data is not None else payload()).encode() if body is None else body
+        values = {'Host':'thepracticalbible.com','Origin':'https://thepracticalbible.com',
+                  'User-Agent':'Mozilla/5.0','Content-Type':'text/plain'}
+        values.update(headers or {})
+        connection = HTTPConnection(*self.http.server_address, timeout=2)
+        try:
+            connection.request(method, path, body=body, headers=values)
+            response = connection.getresponse()
+            response.read()
+            return response.status
+        finally:
+            connection.close()
+
+    def outcomes(self):
+        return {(r['outcome'],r['reason']):r['count'] for r in self.store.diagnostics_report()['rows']}
+
+    def test_accept_duplicate_and_rate_limit_leave_raw_counts_unchanged(self):
+        self.assertEqual(self.request(), 204)
+        self.assertEqual(self.request(), 204)
+        self.assertEqual(self.outcomes(), {('accepted','stored'):1,('duplicate','receipt_reused'):1})
+        self.assertEqual(sum(r['count'] for r in self.store.report()['rows']), 1)
+        self.store.rate[('bible',int(datetime.now(timezone.utc).timestamp())//60)] = 1200
+        self.assertEqual(self.request(data=dict(payload(),receipt='bbbbbbbb-bbbb-4bbb-bbbb-bbbbbbbbbbbb')), 429)
+        self.assertEqual(self.outcomes()[('rate_limited','site_minute_limit')], 1)
+        self.assertEqual(sum(r['count'] for r in self.store.report()['rows']), 1)
+        # Existing rate-limit semantics apply before receipt lookup; no hidden behavior change.
+        self.assertEqual(self.request(), 429)
+
+    def test_validation_failures_have_only_fixed_reason_labels(self):
+        private = 'sensitive-contact-and-token-example'
+        checks = [
+            ({'body':b'{'},400,'json'),
+            ({'body':b'\xff'},400,'json'),
+            ({'body':b'a'*1025},413,'body_size'),
+            ({'headers':{'Content-Length':'bad'}},400,'content_length'),
+            ({'data':dict(payload(),email=private)},400,'schema'),
+            ({'data':dict(payload(),event=private)},400,'enum'),
+            ({'data':dict(payload(),event=[private])},400,'schema'),
+            ({'data':dict(payload(),page='/question/test?token='+private)},400,'page'),
+            ({'data':dict(payload(),receipt=private)},400,'receipt'),
+            ({'data':dict(payload(),event='first_answer')},400,'site_event'),
+            ({'data':dict(payload(),event='question_next_click',target='none')},400,'event_scope'),
+            ({'headers':{'Origin':'https://'+private+'.invalid'}},400,'origin'),
+        ]
+        for args,status,reason in checks:
+            with self.subTest(reason=reason,args=args):
+                self.assertEqual(self.request(**args),status)
+        rows = self.store.diagnostics_report()['rows']
+        self.assertEqual(sum(r['count'] for r in rows),len(checks))
+        self.assertEqual({r['reason'] for r in rows},{x[2] for x in checks})
+        self.assertTrue(all(set(r)=={'day','site','event','quality','outcome','reason','count'} for r in rows))
+        self.assertNotIn(private,json.dumps(rows))
+        self.assertNotIn(private,self.db_dump())
+        self.assertEqual(self.store.report()['rows'],[])
+        self.assertTrue(all(r['site']=='unknown' and r['event']=='unknown' for r in rows if r['reason']=='origin'))
+
+    def db_dump(self):
+        with self.store.connect() as db:
+            return '\n'.join(db.iterdump())
+
+    def test_opt_out_bot_and_wrong_route_have_no_diagnostic_or_marketing_rows(self):
+        for header in [{'DNT':'1'},{'Sec-GPC':'1'},{'User-Agent':'Googlebot'}]:
+            self.assertEqual(self.request(headers=header),204)
+            self.assertEqual(self.request(headers=header,body=b'{'),400)
+        self.assertEqual(self.request(path='/not-a-metrics-route'),404)
+        self.assertEqual(self.request(method='GET',path='/__metrics/v1/diagnostics'),404)
+        self.assertEqual(self.store.report()['rows'],[])
+        self.assertEqual(self.store.diagnostics_report()['rows'],[])
+
+    def test_storage_and_internal_failures_do_not_record_exception_text(self):
+        for error,reason in [(sqlite3.OperationalError('private-db-path-and-query'),'storage'),
+                             (RuntimeError('private-request-detail'),'internal')]:
+            with patch.object(self.store,'record',side_effect=error):
+                self.assertEqual(self.request(),503)
+            self.assertEqual(self.outcomes()[('error',reason)],1)
+        self.assertNotIn('private-',self.db_dump())
+        self.assertEqual(self.store.report()['rows'],[])
+
+    def test_failed_diagnostics_cannot_undo_committed_event_or_expose_identifiers(self):
+        with self.store.connect() as db:
+            db.execute('DROP TABLE collector_diagnostics')
+        self.assertEqual(self.request(),204)
+        self.assertEqual(sum(r['count'] for r in self.store.report()['rows']),1)
+        report=self.store.diagnostics_report()
+        self.assertFalse(report['persisted_available'])
+        self.assertIsNone(report['rows'])
+        self.assertFalse(self.store.diagnose('bible','article_view','visitor','accepted','stored'))
+        self.assertNotIn(payload()['receipt'],json.dumps(report))
+        self.assertNotIn('digest',json.dumps(report))
+
+    def test_existing_database_and_schema1_report_preserved(self):
+        self.request()
+        before=self.store.report()
+        with self.store.connect() as db:
+            db.execute('DROP TABLE collector_diagnostics')
+            db.execute("DELETE FROM metadata WHERE key='collector_diagnostics_started_at'")
+        upgraded=Store(self.dbpath)
+        after=upgraded.report()
+        self.assertEqual(set(after),{'schema','started_at','generated_at','timezone','rows'})
+        self.assertEqual(after['started_at'],before['started_at'])
+        self.assertEqual(after['rows'],before['rows'])
+        self.assertEqual(upgraded.diagnostics_report()['rows'],[])
+        # Reopening must retain the new measurement start instead of claiming historical coverage.
+        self.assertEqual(Store(self.dbpath).diagnostics_started_at,upgraded.diagnostics_started_at)
+
+    def test_test_quality_separation_retention_and_label_bounding(self):
+        now=datetime(2026,11,15,tzinfo=timezone.utc)
+        self.store.diagnose('psychology','first_answer','visitor','accepted','stored',now)
+        self.store.diagnose('psychology','first_answer','test','accepted','stored',now)
+        rows=self.store.diagnostics_report()['rows']
+        self.assertEqual({r['quality'] for r in rows},{'visitor','test'})
+        self.store.diagnose({'secret':'value'},['answer'],['contact'],'made-up-outcome','raw-error',now+timedelta(days=100))
+        rows=self.store.diagnostics_report()['rows']
+        self.assertEqual(len(rows),1)
+        self.assertEqual((rows[0]['site'],rows[0]['event'],rows[0]['quality'],rows[0]['outcome'],rows[0]['reason']),
+                         ('unknown','unknown','unknown','error','internal'))
+        self.assertNotIn('secret',self.db_dump())
+
 if __name__=='__main__': unittest.main()
