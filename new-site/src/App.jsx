@@ -115,6 +115,7 @@ function SiteHeader({ page }) {
               </HeaderMenuItem>
             ))}
         </HeaderNavigation>
+        <div data-language-slot="" />
         <a className="header-quote" href="/contact.html">
           Get a quote <ArrowUpRight size={18} />
         </a>
@@ -307,7 +308,7 @@ function CareersForm() {
             <label>Area of interest
               <select name="role_interest" required defaultValue="">
                 <option value="">Choose one</option>
-                {CAREER_AREAS.map((area) => <option key={area}>{area}</option>)}
+                {CAREER_AREAS.map((area) => <option key={area} value={area}>{area}</option>)}
               </select>
             </label>
             <label><span>Résumé or LinkedIn link <span className="opt">(optional)</span></span><input type="url" name="resume_link" placeholder="https://" maxLength={500} /></label>

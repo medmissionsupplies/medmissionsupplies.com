@@ -16,6 +16,14 @@ import "./theme.css";
 
 import { metadata, routes } from "./routes.mjs";
 function ClientApp() {
+  useEffect(() => {
+    // Load after hydration so the switcher never changes the server-rendered header first.
+    if (document.querySelector('script[data-site-languages]')) return;
+    const script = document.createElement("script");
+    script.dataset.siteLanguages = "";
+    script.src = "/languages/reader.js";
+    document.head.append(script);
+  }, []);
   const [route, setRoute] = useState(() => ({
     page:
       document.documentElement.dataset.page ||

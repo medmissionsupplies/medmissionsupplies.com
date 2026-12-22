@@ -5,6 +5,7 @@ import ShareTools from "./ShareTools.jsx";
 import { equipment, equipmentUrl, photoUrl } from "./catalog.mjs";
 import { researchGuides } from "./research-guide-index.generated.mjs";
 import { articles } from "./articles.mjs";
+import { useSearchStrings } from "./useSearchStrings.js";
 import { matchesGuideSearch } from "./guide-search.mjs";
 
 const resourceUrl = (item) => `/resources/${item.id}.html`;
@@ -50,6 +51,7 @@ export function PhotoCredit({ photo, compact = false }) {
 }
 
 export function ResearchLibrary() {
+  const strings = useSearchStrings();
   const [query, setQuery] = useState("");
   const [category, setCategory] = useState("all");
   const isEquipmentGuide = item => item.librarySection === "equipment" || item.equipmentId;
@@ -61,7 +63,7 @@ export function ResearchLibrary() {
     })),
   ], []);
   const categories = [...new Map(researchGuides.map(item => [item.categoryId, item.category])).entries()];
-  const matches = item => (category === "all" || item.categoryId === category) && matchesGuideSearch(item, query);
+  const matches = item => (category === "all" || item.categoryId === category) && matchesGuideSearch(item, query, strings);
   const visible = guides.filter(matches);
   const visibleDecisions = decisions.filter(matches);
   return <div className="rg-library content-width">
@@ -83,7 +85,9 @@ export function ResearchLibrary() {
           </label>
         </div>
       </div>
-      <p className="rg-result-count" role="status">{visible.length + visibleDecisions.length} guides & articles{category !== "all" || query ? " found" : " · Equipment, buying decisions & ownership"}</p>
+      <p className="rg-result-count" role="status">{(category !== "all" || query) && strings.Results ? (
+        <span translate="no">{strings.Results} · {visible.length + visibleDecisions.length}</span>
+      ) : (<> {visible.length + visibleDecisions.length} guides & articles{category !== "all" || query ? " found" : " · Equipment, buying decisions & ownership"}</>)}</p>
       <div className="rg-guide-grid">{visible.map(item => <article className="rg-guide-card" key={item.id}>
         <a href={resourceUrl(item)}><div className="rg-guide-card-photo"><GuideImage item={item} /></div>
           <div className="rg-guide-card-copy"><span className="rg-card-category">{item.category}</span><h3>{item.sheet?.title || item.title}</h3>
