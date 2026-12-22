@@ -21,7 +21,7 @@ function ClientApp() {
     if (document.querySelector('script[data-site-languages]')) return;
     const script = document.createElement("script");
     script.dataset.siteLanguages = "";
-    script.src = "/languages/reader.js";
+    script.src = "/languages/reader.js?v=2";
     document.head.append(script);
   }, []);
   const [route, setRoute] = useState(() => ({

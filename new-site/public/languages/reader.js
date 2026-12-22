@@ -175,6 +175,13 @@
  function init(){
  mount();refresh();
  let requested=new URL(location.href).searchParams.get("lang")||initialPathLang;try{requested=requested||localStorage.getItem(store)}catch{}
+ // The current page already contains the translation. Render it before fetching the rest of the site.
+ const initial=window.__publicEdition;
+ if(initial && initial.lang===requested && Object.hasOwn(names,requested)){
+   current=requested;dictionary=initial.copy;
+   refresh();walk(document.body);syncEdition(current,false);
+   observer.observe(document.documentElement,{subtree:true,childList:true,characterData:true,attributes:true,attributeFilter:attrs});
+ }
  choose(Object.hasOwn(names,requested)?requested:"en",false);
  }
  if(document.readyState==="loading")document.addEventListener("DOMContentLoaded",init,{once:true});else init();
